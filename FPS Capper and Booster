@@ -1,0 +1,510 @@
+// ==UserScript==
+// @name         Narrow.One FPS Booster & Capper [Vanilla UI]
+// @namespace    https://narrow.one/
+// @version      2.0
+// @description  Boost or cap FPS (30, 60, 90, 120, 144, 240, Custom, Unlimited, VSync) with a vanilla Narrow.One menu button
+// @author       abcde. 
+// @match        *://narrow.one/*
+// @match        *://*.narrow.one/*
+// @run-at       document-start
+// @noframes
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const STORAGE_KEY = 'n1_fps_settings_v2';
+
+    const DEFAULT_CONFIG = {
+        mode: 'capped',      // 'native' | 'capped' | 'unlimited'
+        targetFps: 90,       // Used when mode === 'capped'
+        showCounter: true,   // Top-left FPS overlay
+        forceNoAA: true      // Disable WebGL antialiasing (takes effect on page reload)
+    };
+
+    function loadConfig() {
+        try {
+            const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+            return { ...DEFAULT_CONFIG, ...(saved || {}) };
+        } catch {
+            return { ...DEFAULT_CONFIG };
+        }
+    }
+
+    let config = loadConfig();
+
+    function saveConfig() {
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+        } catch (e) {
+            console.warn('[FPS Capper] Failed to save config:', e);
+        }
+    }
+
+    // ==========================================
+    // ⚡ WEBGL CONTEXT BOOST (runs at document-start)
+    // ==========================================
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, attribs) {
+        if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+            attribs = Object.assign({}, attribs, {
+                powerPreference: 'high-performance',
+                ...(config.forceNoAA ? { antialias: false } : {})
+            });
+        }
+        return originalGetContext.call(this, type, attribs);
+    };
+
+    // ==========================================
+    // ⏱️ BATCHED FPS CAPPER / BOOSTER
+    // ==========================================
+    const nativeRAF = window.requestAnimationFrame.bind(window);
+    const nativeCAF = window.cancelAnimationFrame.bind(window);
+
+    let nextId = 1;
+    const rafQueue = new Map();
+    let frameScheduled = false;
+    let scheduleHandle = null;
+    let scheduleType = null; // 'native' | 'timeout'
+    let nextFrameDeadline = 0;
+
+    function flushFrame() {
+        frameScheduled = false;
+        scheduleHandle = null;
+        scheduleType = null;
+
+        const now = performance.now();
+        if (config.mode === 'capped') {
+            const interval = 1000 / Math.max(1, config.targetFps);
+            nextFrameDeadline += interval;
+            if (nextFrameDeadline < now - interval) {
+                nextFrameDeadline = now + interval;
+            }
+        }
+
+        const callbacks = Array.from(rafQueue.entries());
+        rafQueue.clear();
+        for (const [, cb] of callbacks) {
+            try {
+                cb(now);
+            } catch (err) {
+                console.error('[FPS Capper] Callback error:', err);
+            }
+        }
+    }
+
+    function scheduleNextFrame() {
+        if (frameScheduled) return;
+        frameScheduled = true;
+
+        if (config.mode === 'native') {
+            scheduleType = 'native';
+            scheduleHandle = nativeRAF(() => flushFrame());
+        } else if (config.mode === 'unlimited') {
+            scheduleType = 'timeout';
+            scheduleHandle = window.setTimeout(flushFrame, 0);
+        } else {
+            scheduleType = 'timeout';
+            const interval = 1000 / Math.max(1, config.targetFps);
+            const now = performance.now();
+            if (nextFrameDeadline === 0 || nextFrameDeadline < now - interval * 2) {
+                nextFrameDeadline = now;
+            }
+            const delay = Math.max(0, nextFrameDeadline - now);
+            scheduleHandle = window.setTimeout(flushFrame, delay);
+        }
+    }
+
+    function resetScheduler() {
+        nextFrameDeadline = 0;
+        if (frameScheduled) {
+            if (scheduleType === 'native' && scheduleHandle !== null) {
+                nativeCAF(scheduleHandle);
+            } else if (scheduleType === 'timeout' && scheduleHandle !== null) {
+                clearTimeout(scheduleHandle);
+            }
+            frameScheduled = false;
+            scheduleHandle = null;
+            scheduleType = null;
+            if (rafQueue.size > 0) {
+                scheduleNextFrame();
+            }
+        }
+    }
+
+    window.requestAnimationFrame = function (callback) {
+        const id = nextId++;
+        rafQueue.set(id, callback);
+        scheduleNextFrame();
+        return id;
+    };
+
+    window.cancelAnimationFrame = function (id) {
+        rafQueue.delete(id);
+        if (rafQueue.size === 0 && frameScheduled) {
+            if (scheduleType === 'native' && scheduleHandle !== null) {
+                nativeCAF(scheduleHandle);
+            } else if (scheduleType === 'timeout' && scheduleHandle !== null) {
+                clearTimeout(scheduleHandle);
+            }
+            frameScheduled = false;
+            scheduleHandle = null;
+            scheduleType = null;
+        }
+    };
+
+    // ==========================================
+    // 📊 FPS COUNTER OVERLAY
+    // ==========================================
+    const fpsDisplay = document.createElement('div');
+    Object.assign(fpsDisplay.style, {
+        position: 'fixed',
+        top: '5px',
+        left: '5px',
+        backgroundColor: 'rgba(0, 0, 0, 0.65)',
+        color: '#0f0',
+        padding: '4px 8px',
+        fontSize: '14px',
+        fontFamily: 'monospace',
+        borderRadius: '4px',
+        pointerEvents: 'none',
+        zIndex: '9999',
+        display: config.showCounter ? 'block' : 'none'
+    });
+    fpsDisplay.textContent = 'FPS: --';
+
+    let frames = 0;
+    let lastFpsUpdate = performance.now();
+    function countFPS() {
+        frames++;
+        const now = performance.now();
+        if (now - lastFpsUpdate >= 1000) {
+            if (config.showCounter) {
+                const suffix =
+                    config.mode === 'native'
+                        ? ' (VSync)'
+                        : config.mode === 'unlimited'
+                        ? ' (Max)'
+                        : ` / ${config.targetFps}`;
+                fpsDisplay.textContent = `FPS: ${frames}${suffix}`;
+            }
+            frames = 0;
+            lastFpsUpdate = now;
+        }
+        window.requestAnimationFrame(countFPS);
+    }
+
+    function mountOverlay() {
+        if (!document.body) return;
+        if (!fpsDisplay.isConnected) {
+            document.body.appendChild(fpsDisplay);
+        }
+    }
+
+    // ==========================================
+    // 🖥️ VANILLA NARROW ONE MENU BUTTON & DIALOG
+    // ==========================================
+    function randomSeed() {
+        return Math.floor(Math.random() * 99998) + 1;
+    }
+
+    const FPS_ICON_SVG =
+        'data:image/svg+xml;utf8,' +
+        encodeURIComponent(
+            `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4.93 17.07A9 9 0 1 1 19.07 17.07"/>
+                <path d="M12 13l4-5"/>
+                <circle cx="12" cy="13" r="1.6" fill="black" stroke="none"/>
+                <line x1="6" y1="13" x2="7.5" y2="13"/>
+                <line x1="12" y1="6" x2="12" y2="7.5"/>
+                <line x1="18" y1="13" x2="16.5" y2="13"/>
+            </svg>`
+        );
+
+    const PRESET_FPS = [30, 60, 90, 120, 144, 240];
+    let dialogOpen = false;
+    let curtainEl = null;
+    let dialogEl = null;
+
+    function getCurrentPresetValue() {
+        if (config.mode === 'native') return 'native';
+        if (config.mode === 'unlimited') return 'unlimited';
+        return PRESET_FPS.includes(config.targetFps) ? String(config.targetFps) : 'custom';
+    }
+
+    function createVanillaButton(text, onClick) {
+        const btn = document.createElement('button');
+        btn.classList.add('dialog-button', 'blueNight', 'wrinkledPaper');
+        btn.style.setProperty('--wrinkled-paper-seed', String(randomSeed()));
+        const span = document.createElement('span');
+        span.textContent = text;
+        btn.appendChild(span);
+        btn.addEventListener('click', onClick);
+        return btn;
+    }
+
+    function openFpsDialog() {
+        if (dialogOpen) return;
+        const parent = document.getElementById('gameWrapper') || document.body;
+        if (!parent) return;
+
+        if (document.pointerLockElement && document.exitPointerLock) {
+            document.exitPointerLock();
+        }
+
+        curtainEl = document.createElement('div');
+        curtainEl.classList.add('dialogCurtain', 'fullScreen', 'hidden');
+        curtainEl.style.zIndex = '200';
+        curtainEl.addEventListener('click', closeFpsDialog);
+
+        dialogEl = document.createElement('div');
+        dialogEl.classList.add('dialog', 'wrinkledPaper', 'hidden');
+        dialogEl.style.setProperty('--wrinkled-paper-seed', String(randomSeed()));
+        dialogEl.style.zIndex = '201';
+
+        const titleEl = document.createElement('h2');
+        titleEl.classList.add('dialogTitle', 'blueNight');
+        titleEl.textContent = 'FPS Settings';
+        dialogEl.appendChild(titleEl);
+
+        const listEl = document.createElement('div');
+        listEl.className = 'settings-list';
+        dialogEl.appendChild(listEl);
+
+        // 1. FPS Mode / Preset Dropdown
+        const presetRow = document.createElement('label');
+        presetRow.className = 'settings-item';
+        const presetLabel = document.createElement('div');
+        presetLabel.className = 'settings-item-text';
+        presetLabel.textContent = 'FPS Cap';
+
+        const selectWrap = document.createElement('div');
+        selectWrap.classList.add('dialog-select-wrapper', 'wrinkledPaper');
+        selectWrap.style.setProperty('--wrinkled-paper-seed', String(randomSeed()));
+
+        const selectEl = document.createElement('select');
+        selectEl.classList.add('dialog-select-input', 'blueNight');
+        const options = [
+            ['native', 'Native (VSync)'],
+            ['30', '30 FPS'],
+            ['60', '60 FPS'],
+            ['90', '90 FPS'],
+            ['120', '120 FPS'],
+            ['144', '144 FPS'],
+            ['240', '240 FPS'],
+            ['unlimited', 'Unlimited (Boost)'],
+            ['custom', 'Custom']
+        ];
+        for (const [val, label] of options) {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = label;
+            selectEl.appendChild(opt);
+        }
+        selectEl.value = getCurrentPresetValue();
+        selectWrap.appendChild(selectEl);
+        presetRow.append(presetLabel, selectWrap);
+        listEl.appendChild(presetRow);
+
+        // 2. Custom FPS Slider
+        const sliderRow = document.createElement('label');
+        sliderRow.className = 'settings-item';
+        const sliderLabel = document.createElement('div');
+        sliderLabel.className = 'settings-item-text';
+        sliderLabel.textContent = 'Target FPS';
+
+        const sliderWrap = document.createElement('div');
+        sliderWrap.className = 'settings-item-slider';
+
+        const sliderInput = document.createElement('input');
+        sliderInput.type = 'range';
+        sliderInput.className = 'dialog-range-input';
+        sliderInput.min = '15';
+        sliderInput.max = '360';
+        sliderInput.step = '5';
+        sliderInput.value = String(config.targetFps);
+
+        const sliderValEl = document.createElement('div');
+        sliderValEl.className = 'settings-item-slider-value';
+        sliderValEl.textContent = String(config.targetFps);
+
+        sliderWrap.append(sliderInput, sliderValEl);
+        sliderRow.append(sliderLabel, sliderWrap);
+        listEl.appendChild(sliderRow);
+
+        function syncSliderState() {
+            const isCapped = config.mode === 'capped';
+            sliderInput.disabled = !isCapped;
+            sliderRow.style.opacity = isCapped ? '1' : '0.45';
+            sliderInput.value = String(config.targetFps);
+            sliderValEl.textContent = isCapped ? String(config.targetFps) : '-';
+        }
+        syncSliderState();
+
+        selectEl.addEventListener('change', () => {
+            const v = selectEl.value;
+            if (v === 'native') {
+                config.mode = 'native';
+            } else if (v === 'unlimited') {
+                config.mode = 'unlimited';
+            } else if (v === 'custom') {
+                config.mode = 'capped';
+            } else {
+                config.mode = 'capped';
+                config.targetFps = parseInt(v, 10);
+            }
+            syncSliderState();
+            resetScheduler();
+            saveConfig();
+        });
+
+        sliderInput.addEventListener('input', () => {
+            const fps = parseInt(sliderInput.value, 10);
+            config.mode = 'capped';
+            config.targetFps = fps;
+            selectEl.value = PRESET_FPS.includes(fps) ? String(fps) : 'custom';
+            sliderValEl.textContent = String(fps);
+            resetScheduler();
+            saveConfig();
+        });
+
+        // 3. Show FPS Counter Toggle
+        const counterRow = document.createElement('label');
+        counterRow.className = 'settings-item';
+        const counterLabel = document.createElement('div');
+        counterLabel.className = 'settings-item-text';
+        counterLabel.textContent = 'Show FPS counter';
+        const counterCheck = document.createElement('input');
+        counterCheck.type = 'checkbox';
+        counterCheck.classList.add('dialog-toggle-input', 'wrinkledPaper');
+        counterCheck.style.setProperty('--wrinkled-paper-seed', String(randomSeed()));
+        counterCheck.checked = config.showCounter;
+        counterCheck.addEventListener('input', () => {
+            config.showCounter = counterCheck.checked;
+            fpsDisplay.style.display = config.showCounter ? 'block' : 'none';
+            saveConfig();
+        });
+        counterRow.append(counterLabel, counterCheck);
+        listEl.appendChild(counterRow);
+
+        // 4. Disable WebGL Antialiasing Toggle
+        const aaRow = document.createElement('label');
+        aaRow.className = 'settings-item';
+        const aaLabel = document.createElement('div');
+        aaLabel.className = 'settings-item-text';
+        aaLabel.textContent = 'Force no AA (reload)';
+        const aaCheck = document.createElement('input');
+        aaCheck.type = 'checkbox';
+        aaCheck.classList.add('dialog-toggle-input', 'wrinkledPaper');
+        aaCheck.style.setProperty('--wrinkled-paper-seed', String(randomSeed()));
+        aaCheck.checked = config.forceNoAA;
+        aaCheck.addEventListener('input', () => {
+            config.forceNoAA = aaCheck.checked;
+            saveConfig();
+        });
+        aaRow.append(aaLabel, aaCheck);
+        listEl.appendChild(aaRow);
+
+        // Buttons
+        const buttonsContainer = document.createElement('div');
+        buttonsContainer.className = 'dialogButtonsContainer';
+        buttonsContainer.appendChild(
+            createVanillaButton('Close', () => {
+                saveConfig();
+                closeFpsDialog();
+            })
+        );
+        dialogEl.appendChild(buttonsContainer);
+
+        parent.appendChild(curtainEl);
+        parent.appendChild(dialogEl);
+
+        void dialogEl.offsetWidth;
+        curtainEl.classList.remove('hidden');
+        dialogEl.classList.remove('hidden');
+        dialogOpen = true;
+    }
+
+    function closeFpsDialog() {
+        if (!dialogOpen) return;
+        dialogOpen = false;
+        const c = curtainEl;
+        const d = dialogEl;
+        curtainEl = null;
+        dialogEl = null;
+
+        if (c) c.classList.add('hidden');
+        if (d) d.classList.add('hidden');
+        setTimeout(() => {
+            c?.remove();
+            d?.remove();
+        }, 250);
+    }
+
+    function injectMenuButton() {
+        const menuContainer = document.querySelector('#mainMenu .menu-buttons-container');
+        if (!menuContainer || menuContainer.dataset.n1FpsBtn) return;
+        menuContainer.dataset.n1FpsBtn = 'true';
+
+        const containerEl = document.createElement('div');
+        containerEl.className = 'main-menu-button-container';
+
+        const btnEl = document.createElement('button');
+        btnEl.classList.add('wrinkledPaper', 'main-menu-button');
+        btnEl.style.setProperty('--wrinkled-paper-seed', String(randomSeed()));
+        btnEl.ariaLabel = 'FPS';
+        btnEl.addEventListener('click', openFpsDialog);
+
+        const iconEl = document.createElement('div');
+        iconEl.className = 'buttonImage';
+        iconEl.style.backgroundImage = `url("${FPS_ICON_SVG}")`;
+        iconEl.style.backgroundSize = '65%';
+        btnEl.appendChild(iconEl);
+
+        const textEl = document.createElement('div');
+        textEl.classList.add('main-menu-button-text', 'whiteBigText', 'blueNight');
+        textEl.textContent = 'FPS';
+        textEl.ariaHidden = 'true';
+
+        containerEl.append(btnEl, textEl);
+
+        const exitBtnContainer = menuContainer
+            .querySelector('.main-menu-button.exit-button')
+            ?.closest('.main-menu-button-container');
+
+        if (exitBtnContainer) {
+            menuContainer.insertBefore(containerEl, exitBtnContainer);
+        } else {
+            menuContainer.appendChild(containerEl);
+        }
+    }
+
+    // ==========================================
+    // 🔌 INIT & HOTKEYS
+    // ==========================================
+    const observer = new MutationObserver(() => {
+        mountOverlay();
+        injectMenuButton();
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+
+    window.addEventListener('DOMContentLoaded', () => {
+        mountOverlay();
+        injectMenuButton();
+    });
+
+    window.addEventListener('keydown', (e) => {
+        if (e.code === 'Escape' && dialogOpen) {
+            e.stopPropagation();
+            closeFpsDialog();
+        } else if (e.key === 'F8') {
+            e.preventDefault();
+            if (dialogOpen) closeFpsDialog();
+            else openFpsDialog();
+        }
+    }, true);
+
+    window.requestAnimationFrame(countFPS);
+    console.log(`[Narrow.One FPS] Initialized (${config.mode}, target=${config.targetFps})`);
+})();
